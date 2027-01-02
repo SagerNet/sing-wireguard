@@ -14,6 +14,7 @@ const (
 	rekeyAfterTime      = 120 * time.Second
 	rejectAfterTime     = 180 * time.Second
 	rekeyTimeout        = 5 * time.Second
+	discoveryAttempt    = 2
 	handshakeTimeout    = 90 * time.Second
 	keepaliveTimeout    = 10 * time.Second
 	rekeyAfterMessages  = 1 << 60
@@ -94,7 +95,6 @@ func (p *Peer[T]) tick() {
 		t.persistent = time.Time{}
 	}
 	var packet []byte
-	var retry bool
 	if due(t.retry, now) {
 		if due(t.giveUp, now) {
 			if len(p.staged) != 0 {
@@ -108,7 +108,6 @@ func (p *Peer[T]) tick() {
 				p.authenticated(now)
 			}
 		} else {
-			retry = p.initiation != nil
 			packet = p.initiate(now)
 			t.retry = now.Add(rekeyTimeout + rand.N(334*time.Millisecond))
 		}
@@ -116,11 +115,12 @@ func (p *Peer[T]) tick() {
 	p.schedule()
 	if packet != nil {
 		destination := p.options.Endpoint
+		attempt := p.initiation.attempt
 		p.writers.Add(1)
 		p.access.Unlock()
 		defer p.writers.Done()
-		if err := destination.SendInitiation(p.device.handshakeBuffer(packet)); err != nil && !E.IsMulti(err, net.ErrClosed, context.Canceled) {
-			if retry {
+		if err := destination.SendInitiation(p.device.handshakeBuffer(packet), attempt >= discoveryAttempt); err != nil && !E.IsMulti(err, net.ErrClosed, context.Canceled) {
+			if attempt > 0 {
 				p.device.options.Logger.Debug(E.Cause(err, p, ": send handshake initiation"))
 			} else {
 				p.device.options.Logger.Warn(E.Cause(err, p, ": send handshake initiation"))

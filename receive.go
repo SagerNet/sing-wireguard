@@ -171,18 +171,19 @@ func (p *Peer[T]) accept(batch *inboundBatch, inbound *inboundPackets) func([]*b
 		return p.writeUnmatched
 	}
 
-	now := time.Now()
-	p.options.Endpoint.Authenticated(source)
+	session.source = source
 	established := session == p.next
 	if established {
 		p.forgetInitiation()
 		p.promote(session)
 	}
+	now := time.Now()
+	p.options.Endpoint.Authenticated(source)
 	p.timers.unanswered = time.Time{}
 	if (len(inbound.matched) > 0 || len(inbound.unmatched) > 0) && p.timers.keepalive.IsZero() {
 		p.timers.keepalive = now.Add(keepaliveTimeout)
 	}
-	if session == p.current && session.initiator && now.Sub(session.created) > rejectAfterTime-keepaliveTimeout-rekeyTimeout {
+	if p.current.initiator && now.Sub(p.current.created) > rejectAfterTime-keepaliveTimeout-rekeyTimeout {
 		p.requestHandshake(now)
 	}
 	p.authenticated(now)

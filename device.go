@@ -224,6 +224,7 @@ func (d *Device[T]) Refresh() {
 		peer.access.Lock()
 		if peer.current != nil {
 			peer.timers.keepalive = now
+			peer.requestHandshake(now)
 			peer.schedule()
 		}
 		peer.access.Unlock()

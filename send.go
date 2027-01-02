@@ -197,11 +197,12 @@ func (p *Peer[T]) send(queue <-chan *outboundBatch) {
 		batch.ready.Wait()
 		p.access.Lock()
 		target := p.options.Endpoint
+		destination := batch.session.source
 		valid := p.enabled && batch.generation == p.generation && p.session(batch.session.index) == batch.session
 		p.access.Unlock()
 
 		if valid {
-			err := target.Send(batch.packets)
+			err := target.Send(destination, batch.packets)
 			if err != nil || failures != 0 {
 				failures = p.logPacketResult("data transmission", err, failures)
 			}

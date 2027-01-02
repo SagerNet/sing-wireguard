@@ -205,6 +205,14 @@ func (b *binding) discard(index int, socket *Socket) {
 	}
 }
 
+func (b *binding) sendTo(batch *packetBatch, packets []*buf.Buffer, destination *source) error {
+	local := destination.local
+	if destination.binding != b {
+		local = packetInfo{}
+	}
+	return b.send(batch, packets, destination.address, local)
+}
+
 func (b *binding) send(batch *packetBatch, packets []*buf.Buffer, destination M.Socksaddr, local packetInfo) error {
 	index := 0
 	if destination.IsIPv6() {

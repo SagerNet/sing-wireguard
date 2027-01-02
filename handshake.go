@@ -89,18 +89,20 @@ func (p *Peer[T]) initiate(now time.Time) []byte {
 		p.device.options.Logger.Error(E.Cause(err, p, ": initiate handshake"))
 		return nil
 	}
+	var attempt int
 	if p.initiation != nil {
 		p.device.options.Logger.Debug(p, ": retrying handshake")
 		if p.options.Hybrid {
 			binary.LittleEndian.PutUint32(packet, noise.TypeInitiation|noise.RetryMask)
 		}
 		p.device.deleteIndex(p.initiation.index)
+		attempt = p.initiation.attempt + 1
 	} else if p.active(now) {
 		p.device.options.Logger.Trace(p, ": initiating rekey")
 	} else {
 		p.device.options.Logger.Debug(p, ": initiating handshake")
 	}
-	p.initiation = &initiation{index: index, state: state}
+	p.initiation = &initiation{index: index, state: state, attempt: attempt}
 	p.lastInitiated = now
 	p.cookies.AddMACs(packet)
 	p.timers.keepalive = time.Time{}
@@ -134,7 +136,7 @@ func (p *Peer[T]) respond(source Source, request *noise.Request, retry bool) {
 	endpoint := p.options.Endpoint
 	endpoint.Authenticated(source)
 	p.discard(p.next)
-	p.next = &keypair{Keys: keys, index: index, created: now.Round(0)}
+	p.next = &keypair{Keys: keys, index: index, source: source, created: now.Round(0)}
 	p.timers.erase = now.Add(3 * rejectAfterTime)
 	p.timers.keepalive = time.Time{}
 	p.timers.unanswered = time.Time{}
@@ -147,7 +149,7 @@ func (p *Peer[T]) respond(source Source, request *noise.Request, retry bool) {
 	p.writers.Add(1)
 	p.access.Unlock()
 	defer p.writers.Done()
-	if err := endpoint.Send([]*buf.Buffer{p.device.handshakeBuffer(packet)}); err != nil && !E.IsClosedOrCanceled(err) {
+	if err := endpoint.Send(source, []*buf.Buffer{p.device.handshakeBuffer(packet)}); err != nil && !E.IsClosedOrCanceled(err) {
 		p.device.options.Logger.Warn(E.Cause(err, p, ": send handshake response"))
 	}
 }
@@ -166,7 +168,7 @@ func (p *Peer[T]) finish(source Source, index uint32, packet []byte) {
 	now := time.Now()
 	p.initiation = nil
 	p.options.Endpoint.Authenticated(source)
-	p.promote(&keypair{Keys: keys, index: index, created: now.Round(0), initiator: true})
+	p.promote(&keypair{Keys: keys, index: index, source: source, created: now.Round(0), initiator: true})
 	p.timers.erase = now.Add(3 * rejectAfterTime)
 	p.authenticated(now)
 	p.transmit(nil, true)

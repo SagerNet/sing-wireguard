@@ -15,8 +15,8 @@ const (
 )
 
 type Endpoint interface {
-	Send(packets []*buf.Buffer) error
-	SendInitiation(packet *buf.Buffer) error
+	Send(destination Source, packets []*buf.Buffer) error
+	SendInitiation(packet *buf.Buffer, discover bool) error
 	Authenticated(source Source)
 }
 

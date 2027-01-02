@@ -3,9 +3,11 @@ package udp
 import (
 	"net"
 	"net/netip"
-	"sync"
+	"slices"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-wireguard"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -16,13 +18,7 @@ type endpoint struct {
 	address   M.Socksaddr
 	reserved  [3]byte
 	batch     packetBatch
-
-	access     sync.Mutex
-	generation uint64
-	roaming    M.Socksaddr
-	local      packetInfo
-	initiated  bool
-	lookup     func() ([]netip.Addr, error)
+	known     atomic.Pointer[source]
 }
 
 type source struct {
@@ -50,94 +46,84 @@ func (s *source) Reply(packet *buf.Buffer) error {
 
 func (e *endpoint) Authenticated(remote wireguard.Source) {
 	s := remote.(*source)
-	e.access.Lock()
-	defer e.access.Unlock()
-	if e.transport.current.Load() != s.binding {
+	previous := e.known.Swap(s)
+	if previous == s {
 		return
 	}
-	if e.roaming != s.address {
-		if e.roaming.IsValid() {
-			e.transport.options.Logger.Trace("WireGuard peer endpoint changed from ", e.roaming, " to ", s.address)
-		} else if e.address != s.address {
+	if previous == nil {
+		if e.address != s.address {
 			e.transport.options.Logger.Trace("learned WireGuard peer endpoint ", s.address)
 		}
+	} else if previous.address != s.address {
+		e.transport.options.Logger.Trace("WireGuard peer endpoint changed from ", previous.address, " to ", s.address)
 	}
-	e.generation = s.binding.generation
-	e.roaming = s.address
-	e.local = s.local
-	e.initiated = false
-	e.lookup = nil
 }
 
-func (e *endpoint) Send(packets []*buf.Buffer) error {
-	return e.send(packets, false)
-}
-
-func (e *endpoint) SendInitiation(packet *buf.Buffer) error {
-	return e.send([]*buf.Buffer{packet}, true)
-}
-
-func (e *endpoint) send(packets []*buf.Buffer, initiation bool) error {
-	e.access.Lock()
+func (e *endpoint) Send(destination wireguard.Source, packets []*buf.Buffer) error {
 	b := e.transport.current.Load()
 	if b == nil {
-		e.access.Unlock()
 		buf.ReleaseMulti(packets)
 		return net.ErrClosed
-	}
-	if e.generation != b.generation || initiation && e.initiated {
-		if e.address.IsValid() {
-			e.roaming = M.Socksaddr{}
-		}
-		e.local = packetInfo{}
-		e.lookup = nil
-		e.generation = b.generation
-	}
-	if initiation {
-		e.initiated = true
-	}
-	destination, local := e.roaming, e.local
-	if !destination.IsValid() {
-		destination = e.address
-	}
-	if destination.IsDomain() && (initiation || e.lookup == nil) {
-		ctx := b.ctx
-		e.lookup = sync.OnceValues(func() ([]netip.Addr, error) {
-			return e.transport.options.Lookup(ctx, destination.Fqdn)
-		})
-	}
-	lookup := e.lookup
-	e.access.Unlock()
-	if !destination.IsValid() {
-		buf.ReleaseMulti(packets)
-		return E.New("no WireGuard endpoint")
 	}
 	if e.reserved != [3]byte{} {
 		for _, packet := range packets {
 			copy(packet.Bytes()[1:4], e.reserved[:])
 		}
 	}
-	if !destination.IsDomain() {
-		return b.send(&e.batch, packets, destination, local)
+	return b.sendTo(&e.batch, packets, destination.(*source))
+}
+
+func (e *endpoint) SendInitiation(packet *buf.Buffer, discover bool) error {
+	b := e.transport.current.Load()
+	if b == nil {
+		packet.Release()
+		return net.ErrClosed
 	}
-	addresses, err := lookup()
-	if err != nil {
-		buf.ReleaseMulti(packets)
-		return E.Cause(err, "resolve peer ", destination.Fqdn)
+	if e.reserved != [3]byte{} {
+		copy(packet.Bytes()[1:4], e.reserved[:])
 	}
-	if len(addresses) == 0 {
-		buf.ReleaseMulti(packets)
-		return E.New("no address for peer ", destination.Fqdn)
+	known := e.known.Load()
+	if known != nil && !discover {
+		err := b.sendTo(&e.batch, []*buf.Buffer{packet.ToOwned()}, known)
+		if err == nil || !e.address.IsValid() {
+			packet.Release()
+			return err
+		}
+		known = nil
 	}
-	if !initiation {
-		return b.send(&e.batch, packets, M.SocksaddrFrom(addresses[0].Unmap(), destination.Port), packetInfo{})
+	var destinations []M.Socksaddr
+	var lookupErr error
+	if e.address.IsDomain() {
+		var addresses []netip.Addr
+		addresses, lookupErr = e.transport.options.Lookup(b.ctx, e.address.Fqdn)
+		if lookupErr == nil {
+			destinations = common.Map(addresses, func(address netip.Addr) M.Socksaddr {
+				return M.SocksaddrFrom(address.Unmap(), e.address.Port)
+			})
+		}
+	} else if e.address.IsValid() {
+		destinations = []M.Socksaddr{e.address}
+	}
+	if known != nil && !slices.Contains(destinations, known.address) {
+		destinations = append(destinations, known.address)
+	}
+	if len(destinations) == 0 {
+		packet.Release()
+		if lookupErr != nil {
+			return E.Cause(lookupErr, "resolve peer ", e.address.Fqdn)
+		}
+		if e.address.IsDomain() {
+			return E.New("no address for peer ", e.address.Fqdn)
+		}
+		return E.New("no WireGuard endpoint")
 	}
 	var sent bool
-	for _, address := range addresses[:len(addresses)-1] {
-		err = b.send(&e.batch, []*buf.Buffer{packets[0].ToOwned()}, M.SocksaddrFrom(address.Unmap(), destination.Port), packetInfo{})
+	var err error
+	for _, destination := range destinations[:len(destinations)-1] {
+		err = b.send(&e.batch, []*buf.Buffer{packet.ToOwned()}, destination, packetInfo{})
 		sent = sent || err == nil
 	}
-	err = b.send(&e.batch, packets, M.SocksaddrFrom(addresses[len(addresses)-1].Unmap(), destination.Port), packetInfo{})
+	err = b.send(&e.batch, []*buf.Buffer{packet}, destinations[len(destinations)-1], packetInfo{})
 	if sent {
 		return nil
 	}

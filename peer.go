@@ -45,13 +45,15 @@ type Peer[T any] struct {
 }
 
 type initiation struct {
-	index uint32
-	state *noise.Initiator
+	index   uint32
+	state   *noise.Initiator
+	attempt int
 }
 
 type keypair struct {
 	noise.Keys
 	index     uint32
+	source    Source
 	created   time.Time
 	initiator bool
 	counter   uint64
@@ -126,11 +128,13 @@ func (p *Peer[T]) start() {
 	p.access.Lock()
 	defer p.access.Unlock()
 	p.enabled = true
+	now := time.Now()
 	if p.current != nil {
 		p.timers.erase = p.current.created.Add(3 * rejectAfterTime)
+		p.requestHandshake(now)
 	}
 	if p.current != nil || p.options.PersistentKeepalive > 0 {
-		p.timers.keepalive = time.Now()
+		p.timers.keepalive = now
 	}
 	p.schedule()
 }
